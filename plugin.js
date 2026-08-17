@@ -60,7 +60,192 @@ import { jsx, jsxs } from 'react/jsx-runtime'
 const ID = 'hermes-bots'
 const ROSTER_KEY = [ID, 'roster']
 const ROUTINES_KEY = [ID, 'routines']
-const NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/
+export const NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/
+
+// ── Grok-style managed cockpit ────────────────────────────────────────────────
+//
+// The roster is now a MANAGED cockpit: a fixed, ordered fleet of named bots
+// (Hermes profiles) with fixed display titles, plus a control-room entry for
+// the default ("Grok Boss") profile. Utility/archive profiles are hidden from
+// the roster. Everything below is PURE (no host access, no state) so the
+// Node test harness can verify it directly.
+
+/** The managed fleet — fixed order, fixed display titles. A row renders only
+ *  when the named profile actually exists; a missing profile is skipped
+ *  without reordering the rest. */
+export const COCKPIT_MANIFEST = Object.freeze([
+  { name: 'default', title: 'Grok Boss' },
+  { name: 'paid-media', title: 'Google Ads' },
+  { name: 'formlabs', title: 'Form Labs' },
+  { name: 'ops', title: 'Hermes Ops' },
+  { name: 'seo', title: 'Client Blogs' },
+  { name: 'campaign-manager', title: 'Shoutout Delivery' },
+  { name: 'content', title: 'Media' },
+  { name: 'social', title: 'Social' },
+  { name: 'life', title: 'Life' }
+])
+
+/** Utility/archive profiles — real profiles, kept out of the cockpit roster.
+ *  They stay reachable through the core Sessions/profile UI; the plugin just
+ *  does not surface them as cockpit bots. */
+export const COCKPIT_HIDDEN = Object.freeze([
+  'code',
+  'browser',
+  'research',
+  'web-dev',
+  'revops',
+  'brainiac',
+  'client-success',
+  'reporting',
+  'overnight'
+])
+
+const COCKPIT_MANAGED_BY_NAME = new Map(COCKPIT_MANIFEST.map(entry => [entry.name, entry]))
+const COCKPIT_HIDDEN_SET = new Set(COCKPIT_HIDDEN)
+
+/** Fixed cockpit title for a managed bot, or null for anything unmanaged. */
+export function cockpitTitleFor(name) {
+  return COCKPIT_MANAGED_BY_NAME.get(name)?.title || null
+}
+
+/**
+ * Split a raw profiles.list roster into the cockpit view:
+ *  - managed: existing profiles in exact manifest order, each tagged with its
+ *    fixed role title (missing profiles skipped, never reordered);
+ *  - other:   unmanaged, non-hidden profiles (recent activity first, name as
+ *    tiebreak) — the plugin keeps full edit/create affordances for these;
+ *  - hidden:  utility/archive profiles (excluded from the rendered roster).
+ */
+export function buildCockpitRoster(roster = []) {
+  const byName = new Map(roster.map(bot => [bot.name, bot]))
+
+  const managed = []
+  for (const spec of COCKPIT_MANIFEST) {
+    const bot = byName.get(spec.name)
+    if (bot) {
+      managed.push({ bot, role: spec.title })
+    }
+  }
+
+  const hidden = roster.filter(bot => COCKPIT_HIDDEN_SET.has(bot.name))
+
+  const other = roster
+    .filter(bot => !COCKPIT_MANAGED_BY_NAME.has(bot.name) && !COCKPIT_HIDDEN_SET.has(bot.name))
+    .slice()
+    .sort((a, b) => {
+      const la = a.last_session?.last_active || 0
+      const lb = b.last_session?.last_active || 0
+      if (la !== lb) {
+        return lb - la
+      }
+      return a.name < b.name ? -1 : a.name > b.name ? 1 : 0
+    })
+
+  return { managed, other, hidden }
+}
+
+/** How recently a profile's last_session counts as "recent" (not a poll:
+ *  derived from the roster's existing last_session data). */
+export const RECENT_WINDOW_MS = 30 * 60 * 1000
+
+/**
+ * busy/idle WITHOUT poll loops:
+ *  - 'busy'  → the gateway is mid-turn AND this bot is the active profile
+ *    (host.state.gateway / host.state.profile are push signals);
+ *  - 'recent'→ last_session activity within RECENT_WINDOW_MS;
+ *  - 'idle'  → everything else.
+ * `lastActive` is last_session.last_active in SECONDS (as profiles.list emits).
+ */
+export function computeBotStatus(botName, opts = {}) {
+  const { activeProfile, gatewayState, lastActive, now = Date.now() } = opts
+
+  if (gatewayState === 'busy' && activeProfile && botName === activeProfile) {
+    return 'busy'
+  }
+
+  if (typeof lastActive === 'number' && lastActive > 0 && now - lastActive * 1000 < RECENT_WINDOW_MS) {
+    return 'recent'
+  }
+
+  return 'idle'
+}
+
+/** Count busy/recent/idle across the managed fleet (grouped activity). */
+export function fleetSummary(managedEntries, opts = {}) {
+  const counts = { busy: 0, recent: 0, idle: 0 }
+
+  for (const entry of managedEntries) {
+    const bot = entry.bot
+    const status = computeBotStatus(bot.name, {
+      activeProfile: opts.activeProfile,
+      gatewayState: opts.gatewayState,
+      lastActive: bot.last_session?.last_active,
+      now: opts.now
+    })
+    counts[status]++
+  }
+
+  return counts
+}
+
+/** Compact grouped fleet activity line, e.g. "1 busy · 3 idle". */
+export function fleetSummaryLabel(counts) {
+  const parts = []
+  if (counts.busy) {
+    parts.push(`${counts.busy} busy`)
+  }
+  if (counts.recent) {
+    parts.push(`${counts.recent} recent`)
+  }
+  parts.push(`${counts.idle} idle`)
+  return parts.join(' · ')
+}
+
+/** Model chip text from a profiles.list row — only when the gateway includes
+ *  model info; older gateways simply render no chip. */
+export function modelLabel(bot) {
+  const model = bot?.model
+  if (!model) {
+    return null
+  }
+  if (typeof model === 'string') {
+    const mdl = model.trim()
+    const provider = typeof bot?.provider === 'string' ? bot.provider.trim() : ''
+    if (!mdl) {
+      return null
+    }
+    return provider ? `${provider}/${mdl}` : mdl
+  }
+  if (typeof model === 'object') {
+    const mdl = (model.default || model.id || model.name || '').trim()
+    const provider = (model.provider || '').trim()
+    if (!mdl) {
+      return null
+    }
+    return provider ? `${provider}/${mdl}` : mdl
+  }
+  return null
+}
+
+/**
+ * Persistent-thread behavior: open the profile's last_session when present;
+ * otherwise start a fresh chat for that profile. NEVER fabricates sessions or
+ * titles — the plugin SDK cannot rename a new draft before its first send, so
+ * a brand-new chat simply stays untitled until the first message (documented
+ * limitation, not a bug to paper over).
+ */
+export function openBotThread(bot, api = host) {
+  const last = bot?.last_session
+
+  if (last?.id && typeof api.openSession === 'function') {
+    void api.openSession(last.id, { profile: bot.name })
+  } else if (typeof api.newChat === 'function') {
+    api.newChat(bot.name)
+  } else {
+    api.navigate(last?.id ? `/${encodeURIComponent(last.id)}` : '/')
+  }
+}
+
 
 /** Captured in register() so components can reach plugin storage. */
 let pluginCtx = null
@@ -1151,81 +1336,187 @@ function composeSoul({ name, title, description, roster, customSoul }) {
 
 // ── bot row ──────────────────────────────────────────────────────────────────
 
-function BotRow({ bot, onEdit }) {
+function BotRow({ bot, onEdit, variant = 'standard', fixedTitle = null }) {
   const activeProfile = useValue(host.state.profile)
   const meta = useValue($botMeta)[bot.name]
   const last = bot.last_session
   const isActive = bot.name === activeProfile
   const { shape, color, image } = botAppearance(bot.name, meta)
-  // Reactive eyes: scan while this bot's backend is running a turn in the
-  // active window; calm otherwise. gatewayState is app-wide, so scope to the
-  // active profile's row only.
   const gatewayState = useValue(host.state.gateway)
-  const botMood = isActive && gatewayState === 'busy' ? 'work' : 'idle'
+
+  // busy/idle from push signals (gateway + active profile) and the roster's
+  // last_session — no poll loops. 'busy' eyes scan; everything else idles.
+  const status = computeBotStatus(bot.name, {
+    activeProfile,
+    gatewayState,
+    lastActive: last?.last_active,
+    now: Date.now()
+  })
+  const botMood = status === 'busy' ? 'work' : 'idle'
+
+  // Managed bots carry their fixed cockpit title; unmanaged bots keep the
+  // user-editable title from bot-meta (displayName fallback unchanged).
+  const title = fixedTitle || displayName(bot, meta)
+  const showHandle = fixedTitle
+    ? fixedTitle.trim().toLowerCase() !== bot.name.toLowerCase()
+    : Boolean(meta?.title?.trim() && bot.name.toLowerCase() !== meta.title.trim().toLowerCase())
+  const model = modelLabel(bot)
 
   const open = () => {
     haptic('tap')
     $selectedBot.set(bot.name)
-
-    if (last && typeof host.openSession === 'function') {
-      void host.openSession(last.id, { profile: bot.name })
-    } else if (typeof host.newChat === 'function') {
-      host.newChat(bot.name)
-    } else {
-      host.navigate(last ? `/${encodeURIComponent(last.id)}` : '/')
-    }
+    openBotThread(bot)
   }
 
-  const row = jsxs('button', {
-    type: 'button',
-    onClick: open,
+  const statusDot = jsx('span', {
+    'aria-hidden': true,
+    title: status,
     className: cn(
-      'flex w-full items-center gap-2.5 rounded-md px-2 py-2 text-left transition-colors',
-      'hover:bg-(--chrome-action-hover)',
-      isActive && 'bg-(--chrome-action-hover)'
-    ),
-    children: [
-      jsx('div', {
-        className: 'shrink-0',
-        children: jsx(BotFace, { shape, color, image, size: 34, name: bot.name, mood: botMood })
-      }),
-      jsxs('div', {
-        className: 'min-w-0 flex-1',
-        children: [
-          jsxs('div', {
-            className: 'flex items-baseline justify-between gap-2',
-            children: [
-              jsxs('div', {
-                className: 'flex min-w-0 items-baseline gap-1.5 truncate',
-                children: [
-                  jsx('span', {
-                    className: 'truncate text-[0.8125rem] font-medium',
-                    children: displayName(bot, meta)
-                  }),
-                  bot.name && meta?.title?.trim() && bot.name.toLowerCase() !== meta.title.trim().toLowerCase()
-                    ? jsx('span', {
-                        className: 'shrink-0 font-mono text-[0.6875rem] text-(--ui-text-quaternary)',
-                        children: `@${bot.name}`
-                      })
-                    : null
-                ]
-              }),
-              last
-                ? jsx('span', {
-                    className: 'shrink-0 text-[0.6875rem] text-(--ui-text-quaternary)',
-                    children: relativeTime(last.last_active * 1000)
-                  })
-                : null
-            ]
-          }),
-          jsx('div', {
-            className: 'truncate text-xs text-(--ui-text-tertiary)',
-            children: last?.preview || bot.description || 'No conversations yet — say hi'
-          })
-        ]
-      })
-    ]
+      'size-1.5 shrink-0 rounded-full',
+      status === 'busy' ? 'bg-(--ui-accent)' : status === 'recent' ? 'bg-emerald-500' : 'bg-(--ui-text-quaternary)'
+    )
   })
+
+  const timeNode = last
+    ? jsx('span', {
+        className: 'shrink-0 text-[0.6875rem] text-(--ui-text-quaternary)',
+        children: relativeTime(last.last_active * 1000)
+      })
+    : null
+
+  const handleNode = showHandle
+    ? jsx('span', {
+        className: 'shrink-0 font-mono text-[0.6875rem] text-(--ui-text-quaternary)',
+        children: `@${bot.name}`
+      })
+    : null
+
+  let row
+  if (variant === 'boss') {
+    // Control-room entry: the Grok Boss (default) profile, always first.
+    row = jsxs('button', {
+      type: 'button',
+      onClick: open,
+      className: cn(
+        'flex w-full items-center gap-2.5 rounded-lg border border-(--ui-stroke-secondary) px-2.5 py-2 text-left transition-colors',
+        'hover:bg-(--chrome-action-hover)',
+        isActive && 'bg-(--chrome-action-hover)'
+      ),
+      children: [
+        jsx('div', {
+          className: 'shrink-0',
+          children: jsx(BotFace, { shape, color, image, size: 36, name: bot.name, mood: botMood })
+        }),
+        jsxs('div', {
+          className: 'min-w-0 flex-1',
+          children: [
+            jsx('div', {
+              className: 'text-[0.6rem] font-semibold uppercase tracking-widest text-(--ui-accent)',
+              children: 'Control Room'
+            }),
+            jsxs('div', {
+              className: 'flex min-w-0 items-center gap-1.5',
+              children: [jsx('span', { className: 'truncate text-sm font-semibold', children: title }), handleNode]
+            }),
+            jsx('div', {
+              className: 'truncate text-xs text-(--ui-text-tertiary)',
+              children: last?.preview || bot.description || 'New chat opens here — your thread resumes on click'
+            })
+          ]
+        }),
+        jsxs('div', {
+          className: 'flex shrink-0 flex-col items-end gap-1',
+          children: [statusDot, timeNode]
+        })
+      ]
+    })
+  } else if (variant === 'managed') {
+    // Compact fleet row: role · @handle · status dot · model chip (only when
+    // the gateway includes model info in the list row). No preview noise.
+    row = jsxs('button', {
+      type: 'button',
+      onClick: open,
+      className: cn(
+        'flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors',
+        'hover:bg-(--chrome-action-hover)',
+        isActive && 'bg-(--chrome-action-hover)'
+      ),
+      children: [
+        jsx('div', {
+          className: 'shrink-0',
+          children: jsx(BotFace, { shape, color, image, size: 24, name: bot.name, mood: botMood })
+        }),
+        jsxs('div', {
+          className: 'min-w-0 flex-1',
+          children: [
+            jsxs('div', {
+              className: 'flex min-w-0 items-center gap-1.5',
+              children: [
+                jsx('span', { className: 'truncate text-xs font-medium', children: title }),
+                jsx('span', {
+                  className: 'shrink-0 font-mono text-[0.65rem] text-(--ui-text-quaternary)',
+                  children: `@${bot.name}`
+                }),
+                jsx('span', {
+                  className: 'ml-auto flex shrink-0 items-center gap-1.5',
+                  children: [statusDot, timeNode]
+                })
+              ]
+            }),
+            model
+              ? jsx('div', {
+                  className: 'mt-0.5 flex',
+                  children: jsx('span', {
+                    className:
+                      'max-w-full truncate rounded-sm bg-(--chrome-action-hover) px-1 py-px font-mono text-[0.6rem] text-(--ui-text-tertiary)',
+                    children: model
+                  })
+                })
+              : null
+          ]
+        })
+      ]
+    })
+  } else {
+    // Standard row (unmanaged profiles): avatar, title, preview, timestamp.
+    row = jsxs('button', {
+      type: 'button',
+      onClick: open,
+      className: cn(
+        'flex w-full items-center gap-2.5 rounded-md px-2 py-2 text-left transition-colors',
+        'hover:bg-(--chrome-action-hover)',
+        isActive && 'bg-(--chrome-action-hover)'
+      ),
+      children: [
+        jsx('div', {
+          className: 'shrink-0',
+          children: jsx(BotFace, { shape, color, image, size: 34, name: bot.name, mood: botMood })
+        }),
+        jsxs('div', {
+          className: 'min-w-0 flex-1',
+          children: [
+            jsxs('div', {
+              className: 'flex items-baseline justify-between gap-2',
+              children: [
+                jsxs('div', {
+                  className: 'flex min-w-0 items-baseline gap-1.5 truncate',
+                  children: [jsx('span', { className: 'truncate text-[0.8125rem] font-medium', children: title }), handleNode]
+                }),
+                jsxs('span', {
+                  className: 'flex shrink-0 items-center gap-1.5',
+                  children: [statusDot, timeNode]
+                })
+              ]
+            }),
+            jsx('div', {
+              className: 'truncate text-xs text-(--ui-text-tertiary)',
+              children: last?.preview || bot.description || 'No conversations yet — say hi'
+            })
+          ]
+        })
+      ]
+    })
+  }
 
   return jsxs(ContextMenu, {
     children: [
@@ -2565,8 +2856,11 @@ function RoutinesPane() {
 function BotsPane() {
   const { data, error, isLoading, refetch } = useRoster()
   const gatewayUp = useValue(host.state.gateway) === 'open'
+  const activeProfile = useValue(host.state.profile)
+  const gatewayState = useValue(host.state.gateway)
   const [createOpen, setCreateOpen] = useState(false)
   const [editing, setEditing] = useState(null)
+  const [showOther, setShowOther] = useState(false)
 
   // The socket opening (boot, SSH reconnect, sleep/wake) is the signal to
   // retry immediately instead of waiting out the poll interval.
@@ -2575,10 +2869,22 @@ function BotsPane() {
       void refetch()
     }
   }, [gatewayUp, refetch])
+
   const roster = data?.profiles ?? []
   $lastRoster.set(roster)
   mergeServerMeta(roster)
   pullServerAvatars(roster)
+
+  // Cockpit split: managed fleet in manifest order (Boss entry first as the
+  // control room), unmanaged non-hidden profiles in a collapsible section,
+  // utility/archive profiles hidden from the roster entirely.
+  const cockpit = buildCockpitRoster(roster)
+  const boss = cockpit.managed.find(entry => entry.bot.name === 'default') || null
+  const fleet = cockpit.managed.filter(entry => entry.bot.name !== 'default')
+  const fleetLabel = fleetSummaryLabel(
+    fleetSummary(cockpit.managed, { activeProfile, gatewayState, now: Date.now() })
+  )
+  const onlyHidden = roster.length > 0 && cockpit.managed.length === 0 && cockpit.other.length === 0
 
   return jsxs('div', {
     className: 'flex h-full flex-col',
@@ -2635,7 +2941,68 @@ function BotsPane() {
                 className: 'min-h-0 flex-1',
                 children: jsx('div', {
                   className: 'grid gap-0.5 px-1.5 pb-2',
-                  children: roster.map(bot => jsx(BotRow, { bot, onEdit: setEditing }, bot.name))
+                  children: [
+                    boss
+                      ? jsx(
+                          BotRow,
+                          { bot: boss.bot, onEdit: setEditing, variant: 'boss', fixedTitle: boss.role },
+                          boss.bot.name
+                        )
+                      : null,
+                    fleet.length
+                      ? jsxs('div', {
+                          className: 'mb-0.5 mt-1.5 flex items-center justify-between gap-2 px-1.5',
+                          children: [
+                            jsx('span', {
+                              className: 'text-[0.65rem] font-semibold uppercase tracking-wider text-(--ui-text-quaternary)',
+                              children: 'Managed fleet'
+                            }),
+                            jsx('span', {
+                              className: 'shrink-0 text-[0.6rem] text-(--ui-text-quaternary)',
+                              title: 'busy = running a turn · recent = active within 30 min · idle',
+                              children: fleetLabel
+                            })
+                          ]
+                        })
+                      : null,
+                    ...fleet.map(entry =>
+                      jsx(
+                        BotRow,
+                        { bot: entry.bot, onEdit: setEditing, variant: 'managed', fixedTitle: entry.role },
+                        entry.bot.name
+                      )
+                    ),
+                    onlyHidden
+                      ? jsx('div', {
+                          className: 'px-3 py-2 text-center text-xs leading-5 text-(--ui-text-tertiary)',
+                          children:
+                            'No cockpit profiles yet. Create one with New Agent — existing profiles stay reachable from Sessions.'
+                        })
+                      : null,
+                    cockpit.other.length
+                      ? jsxs('div', {
+                          className: 'mt-2',
+                          children: [
+                            jsxs('button', {
+                              type: 'button',
+                              onClick: () => setShowOther(value => !value),
+                              className:
+                                'flex w-full items-center gap-1 rounded-md px-1.5 py-1 text-[0.65rem] font-semibold uppercase tracking-wider text-(--ui-text-quaternary) transition-colors hover:text-(--ui-text-secondary)',
+                              children: [
+                                jsx(Codicon, {
+                                  name: showOther ? 'chevron-down' : 'chevron-right',
+                                  className: 'text-[0.7rem]'
+                                }),
+                                `Other profiles (${cockpit.other.length})`
+                              ]
+                            }),
+                            showOther
+                              ? cockpit.other.map(bot => jsx(BotRow, { bot, onEdit: setEditing }, bot.name))
+                              : null
+                          ]
+                        })
+                      : null
+                  ]
                 })
               }),
       jsx('div', {
