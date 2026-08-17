@@ -13,16 +13,28 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import plugin, {
+  COCKPIT_ARCHIVES,
   COCKPIT_MANIFEST,
   COCKPIT_HIDDEN,
+  COCKPIT_UTILITIES,
+  FLEET_TASK_PROFILES,
   NAME_RE,
   RECENT_WINDOW_MS,
+  TASK_ID_RE,
+  buildFleetTask,
   buildCockpitRoster,
   cockpitTitleFor,
   computeBotStatus,
+  dispatchFleetTask,
+  fleetTaskTargetGroups,
   fleetSummary,
   fleetSummaryLabel,
   modelLabel,
+  newTaskId,
+  parseFleetTask,
+  resolveTaskSender,
+  selectProfileRoute,
+  serializeFleetTask,
   openBotThread
 } from '../plugin.js'
 
@@ -269,6 +281,188 @@ test('openBotThread degrades to navigate without openSession/newChat', () => {
     ['navigate', '/x%20y'],
     ['navigate', '/']
   ])
+})
+
+// ── Fleet Task v1 contract and target policy ─────────────────────────────────
+
+function sampleTask(patch = {}) {
+  return {
+    task_id: 'ft-12345678',
+    from: 'default',
+    to: 'research',
+    status: 'assigned',
+    objective: 'Return a bounded research finding.',
+    scope: 'Read-only inspection.',
+    non_goals: 'No mutations.',
+    approval_boundary: 'No consequential action.',
+    validation: 'Hermes Boss checks the cited evidence.',
+    proof_required: 'Paths and command results.',
+    return_to: 'default',
+    ...patch
+  }
+}
+
+test('Fleet Task participants are exactly 9 managed plus 5 active utilities', () => {
+  assert.deepEqual(FLEET_TASK_PROFILES, [
+    ...COCKPIT_MANIFEST.map(entry => entry.name),
+    ...COCKPIT_UTILITIES
+  ])
+  assert.equal(new Set(FLEET_TASK_PROFILES).size, 14)
+  for (const archived of COCKPIT_ARCHIVES) {
+    assert.ok(!FLEET_TASK_PROFILES.includes(archived))
+  }
+})
+
+test('target groups expose utilities, exclude archives, and keep fixed labels', () => {
+  const groups = fleetTaskTargetGroups()
+  assert.deepEqual(groups.map(group => group.label), ['Managed fleet', 'Utilities'])
+  assert.deepEqual(
+    groups[1].targets.map(target => target.name),
+    COCKPIT_UTILITIES
+  )
+  const all = groups.flatMap(group => group.targets.map(target => target.name))
+  for (const archived of COCKPIT_ARCHIVES) {
+    assert.ok(!all.includes(archived))
+  }
+})
+
+test('sender is derived from a managed live profile and otherwise fails safe to Hermes Boss', () => {
+  assert.equal(resolveTaskSender('seo'), 'seo')
+  assert.equal(resolveTaskSender('default'), 'default')
+  assert.equal(resolveTaskSender('research'), 'default')
+  assert.equal(resolveTaskSender('brainiac'), 'default')
+  assert.equal(resolveTaskSender('../escape'), 'default')
+})
+
+test('newTaskId is deterministic when injected and always matches the contract', () => {
+  assert.equal(newTaskId(1_800_000_000_000, () => 0), 'ft-mywpiww000000000')
+  assert.match(newTaskId(), TASK_ID_RE)
+})
+
+test('Fleet Task serialization round-trips in canonical order', () => {
+  const built = buildFleetTask(sampleTask())
+  assert.equal(built.ok, true)
+  const serialized = serializeFleetTask(built.task)
+  assert.equal(serialized.ok, true)
+  assert.equal(serialized.text.split('\n')[0], 'FLEET-TASK v1')
+  assert.deepEqual(parseFleetTask(serialized.text), built)
+})
+
+test('Fleet Task validation rejects archive targets, self-dispatch, and header breakout', () => {
+  assert.equal(buildFleetTask(sampleTask({ to: 'brainiac' })).ok, false)
+  assert.equal(buildFleetTask(sampleTask({ to: 'default' })).ok, false)
+  assert.equal(buildFleetTask(sampleTask({ objective: 'first\nstatus: completed' })).ok, false)
+  assert.equal(parseFleetTask(`${serializeFleetTask(sampleTask()).text}\nextra: line`).ok, false)
+})
+
+test('route selection uses exact targetProfile and fails closed on ambiguity', () => {
+  const routeA = { connectionId: 'a', mode: 'remote', profile: 'default', targetProfile: 'research' }
+  const routeB = { connectionId: 'b', mode: 'remote', profile: 'default', targetProfile: 'research' }
+  assert.deepEqual(selectProfileRoute('research', [routeA]), { ok: true, route: routeA })
+  assert.deepEqual(selectProfileRoute('research', [routeA, routeB], { connection_id: 'b' }), {
+    ok: true,
+    route: routeB
+  })
+  assert.equal(selectProfileRoute('research', [routeA, routeB]).ok, false)
+  assert.equal(selectProfileRoute('research', [{ ...routeA, targetProfile: 'code' }]).ok, false)
+})
+
+test('dispatch resumes one exact inbox and uses the same route for every RPC', async () => {
+  const route = { connectionId: 'local', mode: 'local', profile: 'default', targetProfile: 'research' }
+  const calls = []
+  const api = {
+    profileRoutes: async () => [route],
+    requestProfile: async (target, method, payload) => {
+      calls.push({ target, method, payload })
+      if (method === 'session.list') {
+        return { sessions: [{ id: 'stored-inbox', title: 'Agent Inbox' }] }
+      }
+      if (method === 'session.resume') {
+        return { session_id: 'runtime-inbox', running: false, queued: [] }
+      }
+      if (method === 'prompt.submit') {
+        return { ok: true }
+      }
+      throw new Error(`unexpected ${method}`)
+    }
+  }
+  const result = await dispatchFleetTask(sampleTask(), api, { timeoutMs: 1000 })
+  assert.equal(result.ok, true)
+  assert.equal(result.accepted.inbox, 'resumed')
+  assert.deepEqual(calls.map(call => call.method), ['session.list', 'session.resume', 'prompt.submit'])
+  assert.ok(calls.every(call => call.target === route), 'all RPCs must use the exact same route descriptor')
+  assert.equal(calls.filter(call => call.method === 'prompt.submit').length, 1)
+  assert.match(calls[2].payload.text, /^FLEET-TASK v1\n/)
+})
+
+test('dispatch creates a missing inbox, submits once, and reports delivery acceptance only', async () => {
+  const calls = []
+  const api = {
+    requestProfile: async (target, method, payload) => {
+      calls.push({ target, method, payload })
+      if (method === 'session.list') {
+        return { sessions: [] }
+      }
+      if (method === 'session.create') {
+        return { session: { id: 'new-runtime-inbox' } }
+      }
+      if (method === 'prompt.submit') {
+        return { ok: true }
+      }
+      throw new Error(`unexpected ${method}`)
+    }
+  }
+  const result = await dispatchFleetTask(sampleTask(), api, { timeoutMs: 1000 })
+  assert.equal(result.ok, true)
+  assert.deepEqual(calls.map(call => call.method), ['session.list', 'session.create', 'prompt.submit'])
+  assert.equal(result.accepted.inbox, 'created')
+  assert.equal(result.accepted.status, 'assigned')
+  assert.equal('completed' in result.accepted, false)
+})
+
+test('dispatch fails closed for duplicate/busy inboxes and never submits', async () => {
+  for (const scenario of ['duplicate', 'busy']) {
+    const calls = []
+    const api = {
+      requestProfile: async (_target, method) => {
+        calls.push(method)
+        if (method === 'session.list') {
+          return scenario === 'duplicate'
+            ? { sessions: [{ id: 'a', title: 'Agent Inbox' }, { id: 'b', title: 'Agent Inbox' }] }
+            : { sessions: [{ id: 'a', title: 'Agent Inbox' }] }
+        }
+        if (method === 'session.resume') {
+          return { session_id: 'runtime', running: true }
+        }
+        throw new Error('prompt.submit must not be called')
+      }
+    }
+    const result = await dispatchFleetTask(sampleTask(), api, { timeoutMs: 1000 })
+    assert.equal(result.ok, false)
+    assert.ok(!calls.includes('prompt.submit'))
+  }
+})
+
+test('a failed prompt submission is not retried', async () => {
+  const calls = []
+  const api = {
+    requestProfile: async (_target, method) => {
+      calls.push(method)
+      if (method === 'session.list') {
+        return { sessions: [] }
+      }
+      if (method === 'session.create') {
+        return { session_id: 'runtime' }
+      }
+      if (method === 'prompt.submit') {
+        throw new Error('submission failed')
+      }
+      throw new Error(`unexpected ${method}`)
+    }
+  }
+  const result = await dispatchFleetTask(sampleTask(), api, { timeoutMs: 1000 })
+  assert.equal(result.ok, false)
+  assert.equal(calls.filter(method => method === 'prompt.submit').length, 1)
 })
 
 // ── plugin surface + security ────────────────────────────────────────────────

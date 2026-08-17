@@ -11,8 +11,10 @@
  * bot you're currently chatting with — follows the live gateway profile.
  *
  * Bots message each other via each bot's persistent "Agent Inbox" chat
- * (`hermes -p <bot> chat -c "Agent Inbox" -q ...`); @-mentions in any chat
- * become explicit handoffs via composer middleware.
+ * (delivered through the desktop's cross-profile session RPCs); structured
+ * work is dispatched as validated Fleet Task v1 envelopes (Assign task).
+ * @-mentions of active fleet profiles teach that contract via composer
+ * middleware.
  */
 
 import {
@@ -85,19 +87,47 @@ export const COCKPIT_MANIFEST = Object.freeze([
   { name: 'life', title: 'Life' }
 ])
 
-/** Utility/archive profiles — real profiles, kept out of the cockpit roster.
- *  They stay reachable through the core Sessions/profile UI; the plugin just
- *  does not surface them as cockpit bots. */
-export const COCKPIT_HIDDEN = Object.freeze([
+/** ACTIVE utility profiles — real worker profiles, kept out of the cockpit
+ *  roster (they stay reachable through the core Sessions/profile UI) but
+ *  valid Fleet Task v1 dispatch targets, exposed in the Assign task dialog
+ *  under a clearly labeled "Utilities" group. */
+export const COCKPIT_UTILITIES = Object.freeze([
   'code',
   'browser',
   'research',
   'web-dev',
-  'revops',
+  'revops'
+])
+
+/** ARCHIVE-hold profiles — never valid Fleet Task v1 targets and never
+ *  exposed by the plugin as dispatch targets. */
+export const COCKPIT_ARCHIVES = Object.freeze([
   'brainiac',
   'client-success',
   'reporting',
   'overnight'
+])
+
+/** Fixed display labels for the Utilities target group. */
+export const UTILITY_LABELS = Object.freeze({
+  code: 'Code',
+  browser: 'Browser',
+  research: 'Research',
+  'web-dev': 'Web Dev',
+  revops: 'Rev Ops'
+})
+
+/** Everything kept out of the cockpit roster: active utilities + archive-hold.
+ *  Derived from the two parts above so the sets can never drift apart. */
+export const COCKPIT_HIDDEN = Object.freeze([...COCKPIT_UTILITIES, ...COCKPIT_ARCHIVES])
+
+/** The complete active fleet: the managed cockpit (Hermes Boss + 8 roles) plus
+ *  the 5 active utilities. These 14 profiles — and ONLY these — may appear as
+ *  Fleet Task v1 senders/targets. Archive-hold and unmanaged profiles are
+ *  outside the structured fleet. */
+export const FLEET_TASK_PROFILES = Object.freeze([
+  ...COCKPIT_MANIFEST.map(entry => entry.name),
+  ...COCKPIT_UTILITIES
 ])
 
 const COCKPIT_MANAGED_BY_NAME = new Map(COCKPIT_MANIFEST.map(entry => [entry.name, entry]))
@@ -244,6 +274,492 @@ export function openBotThread(bot, api = host) {
   } else {
     api.navigate(last?.id ? `/${encodeURIComponent(last.id)}` : '/')
   }
+}
+
+// ── Fleet Task v1 — persistent structured dispatch ────────────────────────────
+//
+// A Fleet Task is a small, validated, human-readable envelope that the Hermes
+// Boss (or any managed fleet profile) dispatches into another active fleet
+// profile's persistent "Agent Inbox" conversation. Everything below is PURE
+// and Node-tested. A dispatch is only ever ACCEPTED FOR DELIVERY — nothing
+// here claims task completion; the target reports its own status/proof back
+// in its inbox thread.
+
+export const FLEET_TASK_HEADER = 'FLEET-TASK v1'
+export const FLEET_TASK_STATUSES = Object.freeze([
+  'assigned',
+  'accepted',
+  'running',
+  'blocked',
+  'completed',
+  'rejected'
+])
+/** Canonical field order — serialization AND parsing depend on it. */
+export const FLEET_TASK_FIELDS = Object.freeze([
+  'task_id',
+  'from',
+  'to',
+  'status',
+  'objective',
+  'scope',
+  'non_goals',
+  'approval_boundary',
+  'validation',
+  'proof_required',
+  'return_to'
+])
+/** Per-field text bounds. objective is required; the others may be empty. */
+export const FLEET_TASK_LIMITS = Object.freeze({
+  task_id: 64,
+  objective: 2000,
+  scope: 2000,
+  non_goals: 1000,
+  approval_boundary: 1000,
+  validation: 1000,
+  proof_required: 500
+})
+/** Whole-envelope size bound (sum of fields + framing overhead). */
+export const FLEET_TASK_MAX_TEXT = 9000
+export const TASK_ID_RE = /^ft-[a-z0-9]{8,32}$/
+
+const FLEET_TASK_PROFILE_SET = new Set(FLEET_TASK_PROFILES)
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/
+
+/** True only for the 14 active fleet profiles (9 managed + 5 utilities).
+ *  Archive-hold and unmanaged profiles are never Fleet Task participants. */
+export function isFleetTaskProfile(name) {
+  return typeof name === 'string' && FLEET_TASK_PROFILE_SET.has(name)
+}
+
+/** The Fleet Task sender is never user-typed: it is Hermes Boss (default)
+ *  unless the live gateway profile is a MANAGED fleet profile that the
+ *  plugin can prove from host.state.profile. */
+export function resolveTaskSender(currentProfile) {
+  if (
+    typeof currentProfile === 'string' &&
+    NAME_RE.test(currentProfile) &&
+    COCKPIT_MANAGED_BY_NAME.has(currentProfile)
+  ) {
+    return currentProfile
+  }
+  return 'default'
+}
+
+/** Groups for the Assign task target picker: managed fleet plus a clearly
+ *  labeled Utilities group. Archive-hold profiles are intentionally absent. */
+export function fleetTaskTargetGroups() {
+  return [
+    {
+      label: 'Managed fleet',
+      targets: COCKPIT_MANIFEST.map(entry => ({
+        name: entry.name,
+        label: `${entry.title} (@${entry.name})`
+      }))
+    },
+    {
+      label: 'Utilities',
+      targets: COCKPIT_UTILITIES.map(name => ({
+        name,
+        label: `${UTILITY_LABELS[name]} (@${name})`
+      }))
+    }
+  ]
+}
+
+/** Generate a Fleet Task v1 id: 'ft-' + 16 lowercase alphanumerics
+ *  (8 from the base-36 epoch ms, 8 from `rand`) — ALWAYS matches TASK_ID_RE.
+ *  `now`/`rand` are injectable for deterministic tests. */
+export function newTaskId(now = Date.now(), rand = Math.random) {
+  const ts = Math.max(0, Math.trunc(now))
+    .toString(36)
+    .slice(-8)
+    .padStart(8, '0')
+  const tail = Array.from({ length: 8 }, () => {
+    const i = Math.min(35, Math.max(0, Math.floor(Number(rand()) * 36) || 0))
+    return '0123456789abcdefghijklmnopqrstuvwxyz'[i]
+  }).join('')
+  return `ft-${ts}${tail}`
+}
+
+/** Validate a task-shaped object against the full Fleet Task v1 contract.
+ *  Returns { ok: true, task: <normalized copy> } or { ok: false, error }. */
+export function validateFleetTaskObject(task) {
+  if (!task || typeof task !== 'object' || Array.isArray(task)) {
+    return { ok: false, error: 'task must be an object' }
+  }
+  for (const field of FLEET_TASK_FIELDS) {
+    if (!(field in task)) {
+      return { ok: false, error: `missing field '${field}'` }
+    }
+    if (typeof task[field] !== 'string') {
+      return { ok: false, error: `field '${field}' must be a string` }
+    }
+  }
+  if (!TASK_ID_RE.test(task.task_id)) {
+    return { ok: false, error: "task_id must match 'ft-' + 8-32 lowercase alphanumerics" }
+  }
+  for (const field of ['from', 'to', 'return_to']) {
+    if (!isFleetTaskProfile(task[field])) {
+      return { ok: false, error: `field '${field}' ('${task[field]}') is not an active fleet profile` }
+    }
+  }
+  if (task.from === task.to) {
+    return { ok: false, error: 'from and to must be different profiles' }
+  }
+  if (!FLEET_TASK_STATUSES.includes(task.status)) {
+    return { ok: false, error: `status must be one of: ${FLEET_TASK_STATUSES.join('|')}` }
+  }
+  if (!task.objective.trim()) {
+    return { ok: false, error: 'objective is required' }
+  }
+  for (const field of FLEET_TASK_FIELDS) {
+    const max = FLEET_TASK_LIMITS[field]
+    if (max !== undefined && task[field].length > max) {
+      return { ok: false, error: `field '${field}' exceeds the ${max}-char bound` }
+    }
+    if (CONTROL_CHARS_RE.test(task[field])) {
+      return { ok: false, error: `field '${field}' contains control characters` }
+    }
+  }
+  return { ok: true, task: { ...task } }
+}
+
+/** Build a validated Fleet Task v1 envelope. Defaults: status 'assigned',
+ *  return_to = from, freshly generated task_id. */
+export function buildFleetTask(input = {}) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    return { ok: false, error: 'task input must be an object' }
+  }
+  const from = typeof input.from === 'string' ? input.from : ''
+  return validateFleetTaskObject({
+    task_id: typeof input.task_id === 'string' && input.task_id ? input.task_id : newTaskId(),
+    from,
+    to: typeof input.to === 'string' ? input.to : '',
+    status: typeof input.status === 'string' && input.status ? input.status : 'assigned',
+    objective: typeof input.objective === 'string' ? input.objective : '',
+    scope: typeof input.scope === 'string' ? input.scope : '',
+    non_goals: typeof input.non_goals === 'string' ? input.non_goals : '',
+    approval_boundary: typeof input.approval_boundary === 'string' ? input.approval_boundary : '',
+    validation: typeof input.validation === 'string' ? input.validation : '',
+    proof_required: typeof input.proof_required === 'string' ? input.proof_required : '',
+    return_to: typeof input.return_to === 'string' && input.return_to ? input.return_to : from
+  })
+}
+
+/** Canonical, deterministic, human-readable serialization of a valid task. */
+export function serializeFleetTask(task) {
+  const validated = validateFleetTaskObject(task)
+  if (!validated.ok) {
+    return validated
+  }
+  const lines = [FLEET_TASK_HEADER]
+  for (const field of FLEET_TASK_FIELDS) {
+    const value = validated.task[field]
+    lines.push(value ? `${field}: ${value}` : `${field}:`)
+  }
+  return { ok: true, text: lines.join('\n') }
+}
+
+/** Strict parser: exact header, exact canonical field order, no extra lines,
+ *  no control characters, bounded text, fleet membership, known status. */
+export function parseFleetTask(text) {
+  if (typeof text !== 'string') {
+    return { ok: false, error: 'envelope must be a string' }
+  }
+  if (text.length > FLEET_TASK_MAX_TEXT) {
+    return { ok: false, error: 'envelope exceeds the size bound' }
+  }
+  if (CONTROL_CHARS_RE.test(text.replace(/\n/g, ''))) {
+    return { ok: false, error: 'envelope contains control characters' }
+  }
+  const lines = text.split('\n')
+  if (lines[0] !== FLEET_TASK_HEADER) {
+    return { ok: false, error: `envelope must start with '${FLEET_TASK_HEADER}'` }
+  }
+  const body = lines.slice(1)
+  if (body.length !== FLEET_TASK_FIELDS.length) {
+    return {
+      ok: false,
+      error: `envelope must carry exactly ${FLEET_TASK_FIELDS.length} fields in canonical order`
+    }
+  }
+  const task = {}
+  for (let i = 0; i < body.length; i += 1) {
+    const match = /^([a-z_]+): ?(.*)$/.exec(body[i])
+    const expected = FLEET_TASK_FIELDS[i]
+    if (!match || match[1] !== expected) {
+      return { ok: false, error: `malformed envelope: line ${i + 2} must be '${expected}: …'` }
+    }
+    task[match[1]] = match[2]
+  }
+  return validateFleetTaskObject(task)
+}
+
+// ── Fleet Task v1 — dispatch transport ────────────────────────────────────────
+//
+// The bridge talks to the target profile ONLY through host.requestProfile.
+// No shell, no terminal, no daemons, no retries. Fail closed everywhere.
+
+export const INBOX_TITLE = 'Agent Inbox'
+export const INBOX_LIST_LIMIT = 100
+export const DISPATCH_TIMEOUT_MS = 15000
+
+/** Wrap a promise with a hard timeout. The timer is cleared when the promise
+ *  settles, so no lingering handle keeps the process alive. */
+export function withTimeout(promise, ms) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`dispatch timed out after ${ms}ms`))
+    }, ms)
+    promise.then(
+      value => {
+        clearTimeout(timer)
+        resolve(value)
+      },
+      err => {
+        clearTimeout(timer)
+        reject(err)
+      }
+    )
+  })
+}
+
+/** Extract the runtime session id from a session.resume / session.create
+ *  result, or null when the result is malformed. */
+export function extractSessionId(res) {
+  if (res && typeof res === 'object') {
+    if (typeof res.session_id === 'string' && res.session_id.length > 0) {
+      return res.session_id
+    }
+    if (
+      res.session &&
+      typeof res.session === 'object' &&
+      typeof res.session.id === 'string' &&
+      res.session.id.length > 0
+    ) {
+      return res.session.id
+    }
+  }
+  return null
+}
+
+/** A resumed inbox that is already running/inflight/queued must NOT receive a
+ *  new submission — it would collide with the in-flight turn. */
+export function inboxBusy(res) {
+  const check = obj => {
+    if (!obj || typeof obj !== 'object') {
+      return false
+    }
+    if (obj.running) {
+      return true
+    }
+    if (obj.inflight) {
+      return true
+    }
+    const queued = obj.queued
+    if (queued) {
+      if (Array.isArray(queued)) {
+        return queued.length > 0
+      }
+      return true
+    }
+    return false
+  }
+  return check(res) || check(res && res.session)
+}
+
+/** Pick the exact profile route descriptor for a target from
+ *  host.profileRoutes() output. Pure. Route shape:
+ *  { connectionId, mode: 'local'|'remote', profile, targetProfile }.
+ *  Match on targetProfile === target (never `profile`).
+ *  - exactly one match → use it
+ *  - several matches → the roster row's connection id may disambiguate; else fail
+ *  - zero matches → bare-name fallback only for a sole-local topology
+ *  Descriptors are credential-free; nothing here touches endpoints or auth. */
+export function selectProfileRoute(target, routes, rosterRow = null) {
+  if (!Array.isArray(routes) || routes.length === 0) {
+    return { ok: true, route: null }
+  }
+  const exact = routes.filter(r => r && typeof r === 'object' && r.targetProfile === target)
+  if (exact.length === 1) {
+    return { ok: true, route: exact[0] }
+  }
+  if (exact.length > 1) {
+    const conn = rosterRow?.connection_id ?? rosterRow?.connectionId ?? null
+    if (typeof conn === 'string' && conn) {
+      const byConn = exact.filter(r => r.connectionId === conn)
+      if (byConn.length === 1) {
+        return { ok: true, route: byConn[0] }
+      }
+    }
+    return { ok: false, error: `ambiguous profile route for '${target}': ${exact.length} sources` }
+  }
+  const locals = routes.filter(r => r && r.mode === 'local')
+  if (routes.length === 1 && locals.length === 1) {
+    return { ok: true, route: null }
+  }
+  return { ok: false, error: `no route to profile '${target}'` }
+}
+
+/** Resolve how to address the target through host.requestProfile: a
+ *  credential-free route descriptor when the host exposes profileRoutes(),
+ *  or the bare profile name on legacy/sole-local topologies. */
+export async function resolveProfileRoute(target, api = host, rosterRow = null) {
+  if (typeof api?.profileRoutes === 'function') {
+    let routes
+    try {
+      routes = await api.profileRoutes()
+    } catch {
+      routes = null
+    }
+    if (routes !== null) {
+      if (!Array.isArray(routes)) {
+        return { ok: false, error: 'malformed profileRoutes result' }
+      }
+      return selectProfileRoute(target, routes, rosterRow)
+    }
+  }
+  return { ok: true, route: null }
+}
+
+async function dispatchFleetTaskInner(task, api, opts) {
+  const validated = validateFleetTaskObject(task)
+  if (!validated.ok) {
+    return validated
+  }
+  const { to } = validated.task
+  if (!isFleetTaskProfile(to)) {
+    return { ok: false, error: `target '${to}' is not an active fleet profile` }
+  }
+  if (typeof api?.requestProfile !== 'function') {
+    return { ok: false, error: 'dispatch bridge unavailable: host.requestProfile missing' }
+  }
+
+  const route = await resolveProfileRoute(to, api, opts.rosterRow)
+  if (!route.ok) {
+    return route
+  }
+  const target = route.route ?? to
+
+  // Resolve the target's persistent inbox conversation. session.list is
+  // bounded; only an EXACT "Agent Inbox" title counts; more than one exact
+  // match is ambiguous and fails closed.
+  const listRes = await api.requestProfile(target, 'session.list', { limit: INBOX_LIST_LIMIT })
+  if (!listRes || typeof listRes !== 'object' || !Array.isArray(listRes.sessions)) {
+    return { ok: false, error: 'malformed session.list result' }
+  }
+  const sessions = listRes.sessions
+  if (
+    sessions.some(
+      s => !s || typeof s !== 'object' || typeof s.id !== 'string' || s.id.length === 0
+    )
+  ) {
+    return { ok: false, error: 'malformed session.list result (bad session row)' }
+  }
+  const inboxes = sessions.filter(s => typeof s.title === 'string' && s.title === INBOX_TITLE)
+  if (inboxes.length > 1) {
+    return { ok: false, error: `ambiguous inbox: ${inboxes.length} sessions titled '${INBOX_TITLE}'` }
+  }
+
+  let runtimeId
+  let inbox
+  if (inboxes.length === 1) {
+    const resumeRes = await api.requestProfile(target, 'session.resume', {
+      session_id: inboxes[0].id,
+      cols: 96,
+      omit_messages: true,
+      profile: to
+    })
+    runtimeId = extractSessionId(resumeRes)
+    if (!runtimeId) {
+      return { ok: false, error: 'malformed session.resume result (no session id)' }
+    }
+    if (inboxBusy(resumeRes)) {
+      return {
+        ok: false,
+        error: `inbox for '${to}' is busy (running/inflight/queued) — task not submitted`
+      }
+    }
+    inbox = 'resumed'
+  } else {
+    const createRes = await api.requestProfile(target, 'session.create', {
+      cols: 96,
+      source: 'desktop',
+      title: INBOX_TITLE,
+      profile: to
+    })
+    runtimeId = extractSessionId(createRes)
+    if (!runtimeId) {
+      return { ok: false, error: 'malformed session.create result (no session id)' }
+    }
+    inbox = 'created'
+  }
+
+  const serialized = serializeFleetTask(validated.task)
+  if (!serialized.ok) {
+    return serialized
+  }
+
+  // Exactly ONE submission attempt. Any failure here fails closed with NO
+  // retry — a retry could deliver the same task twice.
+  await api.requestProfile(target, 'prompt.submit', {
+    session_id: runtimeId,
+    text: serialized.text
+  })
+
+  // Accepted dispatch metadata ONLY — this is delivery acceptance, not task
+  // completion. The target reports its own status/proof in its inbox thread.
+  return {
+    ok: true,
+    accepted: {
+      task_id: validated.task.task_id,
+      from: validated.task.from,
+      to,
+      status: validated.task.status,
+      session_id: runtimeId,
+      inbox,
+      submitted_at: new Date().toISOString()
+    }
+  }
+}
+
+/** Dispatch a validated Fleet Task v1 envelope into the target's persistent
+ *  Agent Inbox via host.requestProfile. Fails closed on malformed/ambiguous
+ *  RPC results, unknown/unmanaged targets, sender==target, a missing
+ *  requestProfile, or timeout. Never retries. */
+export async function dispatchFleetTask(task, api = host, opts = {}) {
+  const timeoutMs =
+    Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : DISPATCH_TIMEOUT_MS
+  try {
+    return await withTimeout(dispatchFleetTaskInner(task, api, opts), timeoutMs)
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+/** The Fleet Task v1 contract note the @mention middleware appends when the
+ *  draft mentions active fleet profiles. It TEACHES the envelope and demands
+ *  that nothing be reported as completed without the target's reply. */
+export function mentionFleetNote(mentioned) {
+  const targets = mentioned.map(name => `agent '${name}'`).join(' and ')
+  return (
+    `\n\n[Fleet Task v1: the message above is a structured assignment for ${targets}. ` +
+    `Dispatch it as a Fleet Task v1 envelope into that agent's "Agent Inbox" conversation — ` +
+    `prefer the Bots pane "Assign task…" action, or emit exactly:\n\n` +
+    `FLEET-TASK v1\n` +
+    `task_id: ft-<generated>\n` +
+    `from: <your profile name>\n` +
+    `to: ${mentioned[0]}\n` +
+    `status: assigned\n` +
+    `objective: <one sentence: deliverable and why>\n` +
+    `scope: <allowed work>\n` +
+    `non_goals: <explicitly out of scope>\n` +
+    `approval_boundary: <what must not happen without approval>\n` +
+    `validation: <how the result will be checked>\n` +
+    `proof_required: <evidence to return>\n` +
+    `return_to: <your profile name>\n\n` +
+    `Do not claim the task completed: wait for the target's structured reply and report only what it returns.]`
+  )
 }
 
 
@@ -2851,6 +3367,232 @@ function RoutinesPane() {
   })
 }
 
+// ── Fleet Task assignment dialog ─────────────────────────────────────────────
+
+function compactTaskField(value) {
+  return String(value || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function AssignTaskDialog({ open, onClose, currentProfile, roster }) {
+  const sender = resolveTaskSender(currentProfile)
+  const available = new Set((Array.isArray(roster) ? roster : []).map(row => row?.name))
+  const groups = fleetTaskTargetGroups().map(group => ({
+    ...group,
+    targets: group.targets.filter(target => target.name !== sender && available.has(target.name))
+  }))
+  const candidates = groups.flatMap(group => group.targets)
+  const [target, setTarget] = useState('')
+  const [objective, setObjective] = useState('')
+  const [scope, setScope] = useState('')
+  const [nonGoals, setNonGoals] = useState('')
+  const [approvalBoundary, setApprovalBoundary] = useState('')
+  const [validation, setValidation] = useState('')
+  const [proofRequired, setProofRequired] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState(null)
+
+  useEffect(() => {
+    if (!open) {
+      return
+    }
+    if (!candidates.some(candidate => candidate.name === target)) {
+      setTarget(candidates[0]?.name || '')
+    }
+  }, [open, sender, roster, target])
+
+  const reset = () => {
+    setTarget('')
+    setObjective('')
+    setScope('')
+    setNonGoals('')
+    setApprovalBoundary('')
+    setValidation('')
+    setProofRequired('')
+    setBusy(false)
+    setError(null)
+  }
+
+  const submit = async () => {
+    if (busy || !target || !objective.trim()) {
+      return
+    }
+    setBusy(true)
+    setError(null)
+
+    const built = buildFleetTask({
+      from: sender,
+      to: target,
+      status: 'assigned',
+      objective: compactTaskField(objective),
+      scope: compactTaskField(scope),
+      non_goals: compactTaskField(nonGoals),
+      approval_boundary: compactTaskField(approvalBoundary),
+      validation: compactTaskField(validation),
+      proof_required: compactTaskField(proofRequired),
+      return_to: sender
+    })
+    if (!built.ok) {
+      setBusy(false)
+      setError(built.error)
+      return
+    }
+
+    const result = await dispatchFleetTask(built.task, host, {
+      rosterRow: roster.find(row => row?.name === target) || null
+    })
+    if (!result.ok) {
+      setBusy(false)
+      setError(result.error)
+      return
+    }
+
+    host.notify({
+      kind: 'success',
+      message: `${result.accepted.task_id} accepted for delivery to @${result.accepted.to}`
+    })
+    reset()
+    onClose()
+  }
+
+  return jsx(Dialog, {
+    open,
+    onOpenChange: value => {
+      if (!value && !busy) {
+        reset()
+        onClose()
+      }
+    },
+    children: jsxs(DialogContent, {
+      className: 'max-w-lg',
+      children: [
+        jsxs(DialogHeader, {
+          children: [
+            jsx(DialogTitle, { children: 'Assign Fleet Task' }),
+            jsx(DialogDescription, {
+              children: `Send a validated assignment from @${sender} to the target's persistent Agent Inbox. Acceptance means delivered, not completed.`
+            })
+          ]
+        }),
+        jsxs('div', {
+          className: 'grid max-h-[65vh] gap-3 overflow-y-auto pr-1',
+          children: [
+            labeled(
+              'Target',
+              jsxs(Select, {
+                value: target,
+                onValueChange: setTarget,
+                children: [
+                  jsx(SelectTrigger, {
+                    className: 'h-8 rounded-md',
+                    children: jsx(SelectValue, { placeholder: 'Choose an active fleet profile' })
+                  }),
+                  jsx(SelectContent, {
+                    children: groups.flatMap(group => [
+                      jsx(
+                        'div',
+                        {
+                          className: 'px-2 py-1 text-[0.65rem] font-semibold uppercase tracking-wider text-(--ui-text-quaternary)',
+                          children: group.label
+                        },
+                        `group-${group.label}`
+                      ),
+                      ...group.targets.map(item =>
+                        jsx(SelectItem, { value: item.name, children: item.label }, item.name)
+                      )
+                    ])
+                  })
+                ]
+              })
+            ),
+            labeled(
+              'Objective',
+              jsx(Textarea, {
+                autoFocus: true,
+                className: 'min-h-16',
+                placeholder: 'Required: the deliverable and why it matters',
+                value: objective,
+                onChange: event => setObjective(event.target.value)
+              })
+            ),
+            labeled(
+              'Scope',
+              jsx(Input, {
+                placeholder: 'Allowed work and systems',
+                value: scope,
+                onChange: event => setScope(event.target.value)
+              })
+            ),
+            labeled(
+              'Non-goals',
+              jsx(Input, {
+                placeholder: 'Explicitly out of scope',
+                value: nonGoals,
+                onChange: event => setNonGoals(event.target.value)
+              })
+            ),
+            labeled(
+              'Approval boundary',
+              jsx(Input, {
+                placeholder: 'Actions that still require Charles or Hermes Boss',
+                value: approvalBoundary,
+                onChange: event => setApprovalBoundary(event.target.value)
+              })
+            ),
+            labeled(
+              'Validation',
+              jsx(Input, {
+                placeholder: 'How the result will be checked',
+                value: validation,
+                onChange: event => setValidation(event.target.value)
+              })
+            ),
+            labeled(
+              'Proof required',
+              jsx(Input, {
+                placeholder: 'Evidence the target must return',
+                value: proofRequired,
+                onChange: event => setProofRequired(event.target.value)
+              })
+            ),
+            candidates.length === 0
+              ? jsx('div', {
+                  className: 'rounded-md border border-(--ui-stroke-secondary) px-3 py-2 text-xs text-(--ui-accent)',
+                  children: 'No other active fleet profile is reachable from the current roster.'
+                })
+              : null,
+            error
+              ? jsx('div', {
+                  className: 'rounded-md border border-(--ui-stroke-secondary) px-3 py-2 text-xs text-(--ui-accent)',
+                  children: error
+                })
+              : null
+          ]
+        }),
+        jsxs(DialogFooter, {
+          children: [
+            jsx(Button, {
+              variant: 'ghost',
+              disabled: busy,
+              onClick: () => {
+                reset()
+                onClose()
+              },
+              children: 'Cancel'
+            }),
+            jsx(Button, {
+              disabled: busy || !target || !objective.trim(),
+              onClick: submit,
+              children: busy ? 'Delivering…' : 'Assign task'
+            })
+          ]
+        })
+      ]
+    })
+  })
+}
+
 // ── roster pane ──────────────────────────────────────────────────────────────
 
 function BotsPane() {
@@ -2858,6 +3600,7 @@ function BotsPane() {
   const gatewayUp = useValue(host.state.gateway) === 'open'
   const activeProfile = useValue(host.state.profile)
   const gatewayState = useValue(host.state.gateway)
+  const [assignOpen, setAssignOpen] = useState(false)
   const [createOpen, setCreateOpen] = useState(false)
   const [editing, setEditing] = useState(null)
   const [showOther, setShowOther] = useState(false)
@@ -3007,12 +3750,28 @@ function BotsPane() {
               }),
       jsx('div', {
         className: 'border-t border-(--ui-stroke-secondary) p-2',
-        children: jsxs(Button, {
-          className: 'w-full justify-center gap-1.5',
-          variant: 'secondary',
-          onClick: () => setCreateOpen(true),
-          children: [jsx(Codicon, { name: 'add' }), 'New Agent']
+        children: jsxs('div', {
+          className: 'grid grid-cols-2 gap-1.5',
+          children: [
+            jsxs(Button, {
+              className: 'justify-center gap-1.5',
+              onClick: () => setAssignOpen(true),
+              children: [jsx(Codicon, { name: 'send' }), 'Assign task']
+            }),
+            jsxs(Button, {
+              className: 'justify-center gap-1.5',
+              variant: 'secondary',
+              onClick: () => setCreateOpen(true),
+              children: [jsx(Codicon, { name: 'add' }), 'New Agent']
+            })
+          ]
         })
+      }),
+      jsx(AssignTaskDialog, {
+        open: assignOpen,
+        onClose: () => setAssignOpen(false),
+        currentProfile: activeProfile,
+        roster
       }),
       jsx(CreateAgentDialog, {
         open: createOpen,
@@ -3109,10 +3868,11 @@ export default {
       }
     })
 
-    // @-mention middleware: "@<bot> do the thing" in any chat becomes an
-    // explicit handoff instruction the active agent's SOUL.md knows how to
-    // execute. Names are validated against the LIVE roster so
-    // "user@example.com" or an unknown @ passes through untouched.
+    // @-mention middleware: "@<bot> do the thing" in any chat becomes a
+    // structured Fleet Task v1 handoff instruction for ACTIVE fleet profiles.
+    // Names are validated against the LIVE roster so "user@example.com" or an
+    // unknown @ passes through untouched; mentions of non-fleet profiles are
+    // left alone (the structured contract only applies inside the fleet).
     ctx.register({
       id: 'mention-middleware',
       area: COMPOSER_AREAS.middleware,
@@ -3140,16 +3900,16 @@ export default {
             }
           }
 
-          if (!mentioned.length) {
+          // Only active fleet profiles take part in the structured contract.
+          // The note teaches the Fleet Task v1 envelope and forbids claiming
+          // completion without the target's own reply — the middleware itself
+          // never fabricates delivery or completion.
+          const fleet = mentioned.filter(isFleetTaskProfile)
+          if (!fleet.length) {
             return draft
           }
 
-          const note =
-            `\n\n[@mention handoff: deliver the message above to ${mentioned.map(n => `agent '${n}'`).join(' and ')} ` +
-            `via \`hermes -p <agent> chat -c "Agent Inbox" -q "..."\` (prefix it "[Message from agent '<your-name>']"), ` +
-            `wait for the reply, and report it back.]`
-
-          return { ...draft, text: text + note }
+          return { ...draft, text: text + mentionFleetNote(fleet) }
         }
       }
     })

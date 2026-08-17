@@ -14,7 +14,7 @@ A desktop plugin for [Hermes Agent](https://github.com/NousResearch/hermes-agent
 - **Duplicate** (right-click) — full clone of a bot: config, skills, SOUL.md, memory, and its look.
 - **Avatars** — cute geometric faces (7 shapes × 10 colors with blinking eyes that scan while the bot works), an uploaded image, an AI-generated portrait (when an image backend is configured), or a pixel **pet** companion that bounces beside the avatar while the bot is busy.
 - **Routines pane** — recurring tasks per bot, backed by Hermes cron. "Summarize my inbox every morning" lives next to the bot that does it. Runs land in the bot's own chat history.
-- **Bot-to-bot messaging** — every bot has a persistent **Agent Inbox** conversation. Bots message each other with attribution (`[Message from agent 'researcher']`), and their SOUL.md teaches them the protocol, including how to reply.
+- **Fleet task dispatch** — **Assign task** sends a validated Fleet Task v1 envelope directly to an active profile's persistent **Agent Inbox**. Managed specialists and hidden utility workers are valid targets; archive-hold profiles are not.
 - **@mentions** — type `@researcher have a look at this` in any chat and the active bot hands the message off, waits for the reply, and reports back.
 
 ## How it works
@@ -25,9 +25,9 @@ A bot **is** a Hermes profile — isolated config, memory, skills, credentials, 
 - Creation/editing rides the `profiles.*` gateway RPCs (`list`, `create`, `describe`, `configure`).
 - Avatar generation uses the `image.generate` RPC and works over both local and remote gateways (results return as data URLs).
 - Routines are plain Hermes cron jobs namespaced `[bot:<name>] <routine>` — they also show up in `hermes cron list` and the core Cron page.
-- Bot-to-bot messages are real CLI handoffs: `hermes -p <bot> chat -c "Agent Inbox" -q "..."`.
+- Fleet task delivery uses the desktop's standard cross-profile session RPCs. It resumes exactly one `Agent Inbox` conversation or creates it when missing, then submits once to the same resolved profile route.
 
-No core patches, no background daemons, no extra storage: everything is standard Hermes surface.
+No core patches, background daemons, task database, or extra storage: the bridge uses standard Hermes profiles and session history. A successful dispatch means **accepted for delivery**, never task completion; Hermes Boss accepts the target's later proof-bearing reply.
 
 ## Screenshots
 
@@ -61,7 +61,7 @@ Then reload plugins in the Hermes desktop app (Ctrl+K → "Reload desktop plugin
 ## Notes
 
 - Deleting a profile is intentionally not exposed in the UI; use `hermes profile delete <name>`.
-- Bot-to-bot delivery is per-invocation (the receiving bot sees the message in its inbox when it next runs); live interrupt of a mid-conversation bot is upstream future work.
+- Fleet task delivery is one submission per assignment and fails closed when an inbox is ambiguous or busy. It never retries a failed submission because that could duplicate work.
 - Avatar/pet customizations are stored in plugin storage; the profile itself stays clean.
 
 ## License
