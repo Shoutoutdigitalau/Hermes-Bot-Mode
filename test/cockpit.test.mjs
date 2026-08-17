@@ -482,6 +482,9 @@ test('local compatibility errors are phase-labelled and submission is never retr
         if (method === 'session.create') {
           return { session_id: 'runtime' }
         }
+        if (method === 'session.title') {
+          return { pending: false, title: 'Agent Inbox' }
+        }
         throw new Error('offline')
       }
     },
@@ -503,6 +506,9 @@ test('dispatch creates a missing inbox, submits once, and reports delivery accep
       if (method === 'session.create') {
         return { session: { id: 'new-runtime-inbox' } }
       }
+      if (method === 'session.title') {
+        return { pending: false, title: 'Agent Inbox' }
+      }
       if (method === 'prompt.submit') {
         return { ok: true }
       }
@@ -511,10 +517,40 @@ test('dispatch creates a missing inbox, submits once, and reports delivery accep
   }
   const result = await dispatchFleetTask(sampleTask(), api, { timeoutMs: 1000 })
   assert.equal(result.ok, true)
-  assert.deepEqual(calls.map(call => call.method), ['session.list', 'session.create', 'prompt.submit'])
+  assert.deepEqual(calls.map(call => call.method), [
+    'session.list',
+    'session.create',
+    'session.title',
+    'prompt.submit'
+  ])
+  assert.deepEqual(calls[2].payload, {
+    session_id: 'new-runtime-inbox',
+    title: 'Agent Inbox'
+  })
+  assert.ok(calls.every(call => call.target === 'research'))
   assert.equal(result.accepted.inbox, 'created')
   assert.equal(result.accepted.status, 'assigned')
   assert.equal('completed' in result.accepted, false)
+})
+
+test('dispatch fails closed when a new inbox title is not durably confirmed', async () => {
+  const calls = []
+  const result = await dispatchFleetTask(
+    sampleTask(),
+    {
+      request: async (method, payload) => {
+        calls.push({ method, payload })
+        if (method === 'session.list') return { sessions: [] }
+        if (method === 'session.create') return { session_id: 'runtime' }
+        if (method === 'session.title') return { pending: true, title: 'Agent Inbox' }
+        throw new Error('prompt.submit must not be called')
+      }
+    },
+    { timeoutMs: 1000 }
+  )
+  assert.equal(result.ok, false)
+  assert.match(result.error, /inbox title not durable/)
+  assert.ok(!calls.some(call => call.method === 'prompt.submit'))
 })
 
 test('dispatch fails closed for duplicate/busy inboxes and never submits', async () => {
@@ -550,6 +586,9 @@ test('a failed prompt submission is not retried', async () => {
       }
       if (method === 'session.create') {
         return { session_id: 'runtime' }
+      }
+      if (method === 'session.title') {
+        return { pending: false, title: 'Agent Inbox' }
       }
       if (method === 'prompt.submit') {
         throw new Error('submission failed')

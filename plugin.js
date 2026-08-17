@@ -714,6 +714,23 @@ async function dispatchFleetTaskInner(task, api, opts) {
     if (!runtimeId) {
       return { ok: false, error: 'malformed session.create result (no session id)' }
     }
+    // session.create only queues a pending title until the first prompt. The
+    // automatic title generator can otherwise replace "Agent Inbox" with a
+    // summary of the Fleet Task, making the next dispatch create a duplicate
+    // inbox. Persist the operator title before the first prompt and fail closed
+    // unless the gateway confirms the exact durable title.
+    const titleRes = await rpc('session.title', {
+      session_id: runtimeId,
+      title: INBOX_TITLE
+    })
+    if (
+      !titleRes ||
+      typeof titleRes !== 'object' ||
+      titleRes.pending === true ||
+      titleRes.title !== INBOX_TITLE
+    ) {
+      return { ok: false, error: 'malformed session.title result (inbox title not durable)' }
+    }
     inbox = 'created'
   }
 
