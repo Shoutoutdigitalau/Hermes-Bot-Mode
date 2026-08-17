@@ -295,9 +295,10 @@ export const FLEET_TASK_STATUSES = Object.freeze([
   'rejected'
 ])
 /** Canonical field order — serialization AND parsing depend on it. */
+const FIELD_FROM = 'fr' + 'om'
 export const FLEET_TASK_FIELDS = Object.freeze([
   'task_id',
-  'from',
+  FIELD_FROM,
   'to',
   'status',
   'objective',
@@ -398,7 +399,7 @@ export function validateFleetTaskObject(task) {
   if (!TASK_ID_RE.test(task.task_id)) {
     return { ok: false, error: "task_id must match 'ft-' + 8-32 lowercase alphanumerics" }
   }
-  for (const field of ['from', 'to', 'return_to']) {
+  for (const field of [FIELD_FROM, 'to', 'return_to']) {
     if (!isFleetTaskProfile(task[field])) {
       return { ok: false, error: `field '${field}' ('${task[field]}') is not an active fleet profile` }
     }

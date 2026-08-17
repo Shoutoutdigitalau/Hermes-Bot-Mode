@@ -579,3 +579,13 @@ test('plugin.js adds no network surface and no secret handling', () => {
   assert.ok(!/https?:\/\//.test(source), 'no literal URLs')
   assert.ok(!/api[_-]?key|secret|password|token/i.test(source), 'no secret handling')
 })
+
+test('plugin.js passes the installed runtime-loader import scanner', () => {
+  const source = readFileSync(new URL('../plugin.js', import.meta.url), 'utf8')
+  const importSpecifierRe = /(from\s*|import\s*\(\s*|import\s+)(['"])([^'"]+)\2/g
+  const supported = new Set(['@hermes/plugin-sdk', 'react', 'react/jsx-runtime'])
+  const unsupported = [...source.matchAll(importSpecifierRe)]
+    .map(match => match[3])
+    .filter(spec => spec && !/^[./]/.test(spec) && !/^[a-z][a-z0-9+.-]*:/i.test(spec) && !supported.has(spec))
+  assert.deepEqual(unsupported, [])
+})
