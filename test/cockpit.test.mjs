@@ -365,6 +365,21 @@ test('route selection uses exact targetProfile and fails closed on ambiguity', (
   })
   assert.equal(selectProfileRoute('research', [routeA, routeB]).ok, false)
   assert.equal(selectProfileRoute('research', [{ ...routeA, targetProfile: 'code' }]).ok, false)
+  assert.equal(selectProfileRoute('research', []).ok, false)
+})
+
+test('dispatch fails closed when an available profileRoutes lookup fails', async () => {
+  const calls = []
+  const api = {
+    profileRoutes: async () => {
+      throw new Error('route registry unavailable')
+    },
+    requestProfile: async (...args) => calls.push(args)
+  }
+  const result = await dispatchFleetTask(sampleTask(), api, { timeoutMs: 1000 })
+  assert.equal(result.ok, false)
+  assert.match(result.error, /profileRoutes lookup failed/)
+  assert.deepEqual(calls, [])
 })
 
 test('dispatch resumes one exact inbox and uses the same route for every RPC', async () => {

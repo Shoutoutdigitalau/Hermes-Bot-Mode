@@ -578,7 +578,7 @@ export function inboxBusy(res) {
  *  Descriptors are credential-free; nothing here touches endpoints or auth. */
 export function selectProfileRoute(target, routes, rosterRow = null) {
   if (!Array.isArray(routes) || routes.length === 0) {
-    return { ok: true, route: null }
+    return { ok: false, error: `no route to profile '${target}'` }
   }
   const exact = routes.filter(r => r && typeof r === 'object' && r.targetProfile === target)
   if (exact.length === 1) {
@@ -610,14 +610,12 @@ export async function resolveProfileRoute(target, api = host, rosterRow = null) 
     try {
       routes = await api.profileRoutes()
     } catch {
-      routes = null
+      return { ok: false, error: 'profileRoutes lookup failed' }
     }
-    if (routes !== null) {
-      if (!Array.isArray(routes)) {
-        return { ok: false, error: 'malformed profileRoutes result' }
-      }
-      return selectProfileRoute(target, routes, rosterRow)
+    if (!Array.isArray(routes)) {
+      return { ok: false, error: 'malformed profileRoutes result' }
     }
+    return selectProfileRoute(target, routes, rosterRow)
   }
   return { ok: true, route: null }
 }
