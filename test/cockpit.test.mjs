@@ -32,7 +32,7 @@ const NOW = 1_800_000_000_000 // fixed epoch ms for deterministic status math
 
 test('managed manifest: exact roster, order and titles', () => {
   assert.deepEqual(COCKPIT_MANIFEST, [
-    { name: 'default', title: 'Grok Boss' },
+    { name: 'default', title: 'Hermes Boss' },
     { name: 'paid-media', title: 'Google Ads' },
     { name: 'formlabs', title: 'Form Labs' },
     { name: 'ops', title: 'Hermes Ops' },
@@ -65,7 +65,7 @@ test('every manifest and hidden name is a valid Hermes profile name', () => {
 })
 
 test('cockpitTitleFor maps managed names to fixed titles only', () => {
-  assert.equal(cockpitTitleFor('default'), 'Grok Boss')
+  assert.equal(cockpitTitleFor('default'), 'Hermes Boss')
   assert.equal(cockpitTitleFor('campaign-manager'), 'Shoutout Delivery')
   assert.equal(cockpitTitleFor('social'), 'Social')
   assert.equal(cockpitTitleFor('experiment-x'), null)

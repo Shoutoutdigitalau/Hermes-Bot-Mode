@@ -66,7 +66,7 @@ export const NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/
 //
 // The roster is now a MANAGED cockpit: a fixed, ordered fleet of named bots
 // (Hermes profiles) with fixed display titles, plus a control-room entry for
-// the default ("Grok Boss") profile. Utility/archive profiles are hidden from
+// the default ("Hermes Boss") profile. Utility/archive profiles are hidden from
 // the roster. Everything below is PURE (no host access, no state) so the
 // Node test harness can verify it directly.
 
@@ -74,7 +74,7 @@ export const NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/
  *  when the named profile actually exists; a missing profile is skipped
  *  without reordering the rest. */
 export const COCKPIT_MANIFEST = Object.freeze([
-  { name: 'default', title: 'Grok Boss' },
+  { name: 'default', title: 'Hermes Boss' },
   { name: 'paid-media', title: 'Google Ads' },
   { name: 'formlabs', title: 'Form Labs' },
   { name: 'ops', title: 'Hermes Ops' },
@@ -1393,7 +1393,7 @@ function BotRow({ bot, onEdit, variant = 'standard', fixedTitle = null }) {
 
   let row
   if (variant === 'boss') {
-    // Control-room entry: the Grok Boss (default) profile, always first.
+    // Control-room entry: the Hermes Boss (default) profile, always first.
     row = jsxs('button', {
       type: 'button',
       onClick: open,
