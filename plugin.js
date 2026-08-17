@@ -497,8 +497,9 @@ export function parseFleetTask(text) {
 
 // ── Fleet Task v1 — dispatch transport ────────────────────────────────────────
 //
-// The bridge talks to the target profile ONLY through host.requestProfile.
-// No shell, no terminal, no daemons, no retries. Fail closed everywhere.
+// Modern Desktop builds route through host.requestProfile. Older local-only
+// builds use the active gateway's profile-scoped session RPC contract. No
+// shell, terminal, daemon, auxiliary transport, or retry is involved.
 
 export const INBOX_TITLE = 'Agent Inbox'
 export const INBOX_LIST_LIMIT = 100
@@ -550,7 +551,7 @@ export function inboxBusy(res) {
     if (!obj || typeof obj !== 'object') {
       return false
     }
-    if (obj.running) {
+    if (obj.running || obj.auto_continue || obj.hydrating) {
       return true
     }
     if (obj.inflight) {
@@ -565,7 +566,7 @@ export function inboxBusy(res) {
     }
     return false
   }
-  return check(res) || check(res && res.session)
+  return check(res) || check(res && res.info) || check(res && res.session)
 }
 
 /** Pick the exact profile route descriptor for a target from
@@ -629,20 +630,42 @@ async function dispatchFleetTaskInner(task, api, opts) {
   if (!isFleetTaskProfile(to)) {
     return { ok: false, error: `target '${to}' is not an active fleet profile` }
   }
-  if (typeof api?.requestProfile !== 'function') {
-    return { ok: false, error: 'dispatch bridge unavailable: host.requestProfile missing' }
+  const hasRoutedRpc = typeof api?.requestProfile === 'function'
+  const hasLocalRpc = typeof api?.request === 'function'
+  if (!hasRoutedRpc && !hasLocalRpc) {
+    return { ok: false, error: 'dispatch bridge unavailable: no supported host RPC' }
   }
 
-  const route = await resolveProfileRoute(to, api, opts.rosterRow)
-  if (!route.ok) {
-    return route
+  let target = null
+  if (hasRoutedRpc) {
+    const route = await resolveProfileRoute(to, api, opts.rosterRow)
+    if (!route.ok) {
+      return route
+    }
+    target = route.route ?? to
   }
-  const target = route.route ?? to
+
+  // The installed pre-routing Desktop SDK exposes only host.request. Its
+  // gateway still supports app-global profile scoping for session
+  // list/create/resume; the returned runtime session then receives the prompt
+  // on that same gateway. Modern builds use one exact route descriptor for all
+  // calls. Keep errors phase-labelled and never retry.
+  const rpc = async (method, payload) => {
+    try {
+      if (hasRoutedRpc) {
+        return await api.requestProfile(target, method, payload)
+      }
+      return await api.request(method, payload)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      throw new Error(`${method} failed: ${message}`)
+    }
+  }
 
   // Resolve the target's persistent inbox conversation. session.list is
   // bounded; only an EXACT "Agent Inbox" title counts; more than one exact
   // match is ambiguous and fails closed.
-  const listRes = await api.requestProfile(target, 'session.list', { limit: INBOX_LIST_LIMIT })
+  const listRes = await rpc('session.list', { limit: INBOX_LIST_LIMIT, profile: to })
   if (!listRes || typeof listRes !== 'object' || !Array.isArray(listRes.sessions)) {
     return { ok: false, error: 'malformed session.list result' }
   }
@@ -662,7 +685,7 @@ async function dispatchFleetTaskInner(task, api, opts) {
   let runtimeId
   let inbox
   if (inboxes.length === 1) {
-    const resumeRes = await api.requestProfile(target, 'session.resume', {
+    const resumeRes = await rpc('session.resume', {
       session_id: inboxes[0].id,
       cols: 96,
       omit_messages: true,
@@ -680,7 +703,7 @@ async function dispatchFleetTaskInner(task, api, opts) {
     }
     inbox = 'resumed'
   } else {
-    const createRes = await api.requestProfile(target, 'session.create', {
+    const createRes = await rpc('session.create', {
       cols: 96,
       source: 'desktop',
       title: INBOX_TITLE,
@@ -700,7 +723,7 @@ async function dispatchFleetTaskInner(task, api, opts) {
 
   // Exactly ONE submission attempt. Any failure here fails closed with NO
   // retry — a retry could deliver the same task twice.
-  await api.requestProfile(target, 'prompt.submit', {
+  await rpc('prompt.submit', {
     session_id: runtimeId,
     text: serialized.text
   })
@@ -722,9 +745,10 @@ async function dispatchFleetTaskInner(task, api, opts) {
 }
 
 /** Dispatch a validated Fleet Task v1 envelope into the target's persistent
- *  Agent Inbox via host.requestProfile. Fails closed on malformed/ambiguous
- *  RPC results, unknown/unmanaged targets, sender==target, a missing
- *  requestProfile, or timeout. Never retries. */
+ *  Agent Inbox through routed RPC, or the older local profile-scoped gateway
+ *  contract. Fails closed on malformed/ambiguous RPC results,
+ *  unknown/unmanaged targets, sender==target, unavailable RPC, or timeout.
+ *  Never retries. */
 export async function dispatchFleetTask(task, api = host, opts = {}) {
   const timeoutMs =
     Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : DISPATCH_TIMEOUT_MS

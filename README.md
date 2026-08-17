@@ -25,7 +25,7 @@ A bot **is** a Hermes profile — isolated config, memory, skills, credentials, 
 - Creation/editing rides the `profiles.*` gateway RPCs (`list`, `create`, `describe`, `configure`).
 - Avatar generation uses the `image.generate` RPC and works over both local and remote gateways (results return as data URLs).
 - Routines are plain Hermes cron jobs namespaced `[bot:<name>] <routine>` — they also show up in `hermes cron list` and the core Cron page.
-- Fleet task delivery uses the desktop's standard cross-profile session RPCs. It resumes exactly one `Agent Inbox` conversation or creates it when missing, then submits once to the same resolved profile route.
+- Fleet task delivery uses the desktop's standard cross-profile session RPCs. Modern builds use one resolved profile route; older local-only builds use the active gateway's profile-scoped session contract. Both resume exactly one `Agent Inbox` conversation or create it when missing, then submit once with no retry.
 
 No core patches, background daemons, task database, or extra storage: the bridge uses standard Hermes profiles and session history. A successful dispatch means **accepted for delivery**, never task completion; Hermes Boss accepts the target's later proof-bearing reply.
 

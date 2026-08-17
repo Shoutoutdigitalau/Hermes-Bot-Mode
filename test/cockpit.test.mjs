@@ -386,6 +386,9 @@ test('dispatch resumes one exact inbox and uses the same route for every RPC', a
   const route = { connectionId: 'local', mode: 'local', profile: 'default', targetProfile: 'research' }
   const calls = []
   const api = {
+    request: async () => {
+      throw new Error('legacy request must not be used when routed RPC exists')
+    },
     profileRoutes: async () => [route],
     requestProfile: async (target, method, payload) => {
       calls.push({ target, method, payload })
@@ -408,6 +411,85 @@ test('dispatch resumes one exact inbox and uses the same route for every RPC', a
   assert.ok(calls.every(call => call.target === route), 'all RPCs must use the exact same route descriptor')
   assert.equal(calls.filter(call => call.method === 'prompt.submit').length, 1)
   assert.match(calls[2].payload.text, /^FLEET-TASK v1\n/)
+})
+
+test('dispatch supports the installed local-only SDK through profile-scoped gateway RPC', async () => {
+  const calls = []
+  const api = {
+    request: async (method, payload) => {
+      calls.push({ method, payload })
+      if (method === 'session.list') {
+        return { sessions: [{ id: 'stored-inbox', title: 'Agent Inbox' }] }
+      }
+      if (method === 'session.resume') {
+        return { session_id: 'runtime-inbox', info: { running: false }, queued: [] }
+      }
+      if (method === 'prompt.submit') {
+        return { ok: true }
+      }
+      throw new Error(`unexpected ${method}`)
+    }
+  }
+  const result = await dispatchFleetTask(sampleTask(), api, { timeoutMs: 1000 })
+  assert.equal(result.ok, true)
+  assert.deepEqual(calls.map(call => call.method), ['session.list', 'session.resume', 'prompt.submit'])
+  assert.equal(calls[0].payload.profile, 'research')
+  assert.equal(calls[1].payload.profile, 'research')
+  assert.equal('profile' in calls[2].payload, false)
+  assert.equal(calls.filter(call => call.method === 'prompt.submit').length, 1)
+})
+
+test('busy detection follows the real resume response shape', async () => {
+  for (const response of [
+    { session_id: 'runtime', info: { running: true } },
+    { session_id: 'runtime', inflight: { turn: 1 } },
+    { session_id: 'runtime', queued: [{ text: 'next' }] },
+    { session_id: 'runtime', auto_continue: true },
+    { session_id: 'runtime', hydrating: true }
+  ]) {
+    const calls = []
+    const result = await dispatchFleetTask(
+      sampleTask(),
+      {
+        request: async method => {
+          calls.push(method)
+          if (method === 'session.list') {
+            return { sessions: [{ id: 'stored-inbox', title: 'Agent Inbox' }] }
+          }
+          if (method === 'session.resume') {
+            return response
+          }
+          throw new Error('prompt.submit must not be called')
+        }
+      },
+      { timeoutMs: 1000 }
+    )
+    assert.equal(result.ok, false)
+    assert.ok(!calls.includes('prompt.submit'))
+  }
+})
+
+test('local compatibility errors are phase-labelled and submission is never retried', async () => {
+  const calls = []
+  const result = await dispatchFleetTask(
+    sampleTask(),
+    {
+      request: async method => {
+        calls.push(method)
+        if (method === 'session.list') {
+          return { sessions: [] }
+        }
+        if (method === 'session.create') {
+          return { session_id: 'runtime' }
+        }
+        throw new Error('offline')
+      }
+    },
+    { timeoutMs: 1000 }
+  )
+  assert.equal(result.ok, false)
+  assert.match(result.error, /prompt\.submit failed: offline/)
+  assert.equal(calls.filter(method => method === 'prompt.submit').length, 1)
 })
 
 test('dispatch creates a missing inbox, submits once, and reports delivery acceptance only', async () => {
